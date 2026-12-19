@@ -26,6 +26,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"go.opentelemetry.io/otel/codes"
 )
 
 func env(k, def string) string {
@@ -42,7 +43,7 @@ func client(endpoint, region, key, secret string) (*minio.Client, error) {
 	}
 	return minio.New(u.Host, &minio.Options{
 		Creds: credentials.NewStaticV4(key, secret, ""), Secure: u.Scheme == "https",
-		Region: region, BucketLookup: minio.BucketLookupPath,
+		Region: region, BucketLookup: minio.BucketLookupPath, Transport: traced,
 	})
 }
 
@@ -77,7 +78,7 @@ func ensureBackupBucket(ctx context.Context) error {
 func salesReport(ctx context.Context, now time.Time) error {
 	statsURL := env("STATS_URL", "https://api-acme.nalyx.dev/stats")
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, statsURL, nil)
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 20 * time.Second, Transport: traced}).Do(req)
 	if err != nil {
 		return fmt.Errorf("report: %w", err)
 	}
@@ -105,13 +106,28 @@ func salesReport(ctx context.Context, now time.Time) error {
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	flush := tracing(ctx)
+	ctx, run := tracer.Start(ctx, "hourly housekeeping")
 	var failed []string
-	for _, step := range []func(context.Context) error{ensureBackupBucket, func(ctx context.Context) error { return salesReport(ctx, time.Now()) }} {
-		if err := step(ctx); err != nil {
+	steps := []struct {
+		name string
+		do   func(context.Context) error
+	}{
+		{"keep backup bucket", ensureBackupBucket},
+		{"save sales report", func(ctx context.Context) error { return salesReport(ctx, time.Now()) }},
+	}
+	for _, st := range steps {
+		sctx, span := tracer.Start(ctx, st.name)
+		if err := st.do(sctx); err != nil {
 			log.Print(err)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			failed = append(failed, err.Error())
 		}
+		span.End()
 	}
+	run.End()
+	flush()
 	if len(failed) == 2 {
 		log.Printf("both steps failed: %s", strings.Join(failed, "; "))
 		os.Exit(1)
