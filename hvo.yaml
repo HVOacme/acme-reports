@@ -10,3 +10,8 @@ env:
   STATS_URL: https://api-acme.nalyx.dev/stats
 needs:
   bucket: {}                 # the reports: reports/<date>.json, reports/latest.json
+
+# A tag (prod-YYYYMMDD-HHMM) and release page in this repository for each
+# production release; deployments show in GitHub too (on by default).
+git:
+  releases: true
